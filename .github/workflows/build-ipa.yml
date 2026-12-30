@@ -1,0 +1,108 @@
+# Build an unsigned IPA for sideloading, without a local Mac.
+#
+# This workflow builds Lyricar for a real iPhone on the GitHub macos-26
+# runner (Xcode 26) and packages the result as an unsigned IPA. Install
+# the IPA with AltStore or SideStore, which re-sign it with your own
+# Apple ID. No CarPlay entitlement is needed for this path: on iOS 26
+# the Live Activity and the small widgets still reach the CarPlay
+# dashboard. The full Lyricar icon on the CarPlay home screen needs
+# Apple's CarPlay audio grant, which this workflow does not request.
+#
+# Setup, once:
+#   1. Fork noluyorAbi/lyricar on GitHub.
+#   2. Add this file as .github/workflows/build-ipa.yml in your fork.
+#   3. Add a repository secret named SPOTIFY_CLIENT_ID with the client
+#      ID of your Spotify developer app. Redirect URI to register there:
+#      http://127.0.0.1:3000/spotify/callback
+#   4. Run this workflow from the Actions tab and download the
+#      lyricar-unsigned-ipa artifact.
+#
+# Notes:
+#   - A free Apple ID signs sideloaded apps for 7 days. Reinstall or
+#     re-sign after that. A paid Apple Developer Program membership
+#     removes the 7 day limit.
+#   - Spotify keeps new developer apps in Development Mode: at most
+#     5 users, added by hand under User Management, and the owner
+#     needs Spotify Premium for playback controls.
+#   - Lyrics come from LRCLIB at runtime. Not every track has synced
+#     lyrics there.
+name: build-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_prefix:
+        description: "Reverse-DNS bundle prefix, for example com.dominikpaczkowski"
+        required: true
+        default: "com.dominikpaczkowski"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA for sideloading
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Spotify secret
+        run: |
+          if [ -z "${{ secrets.SPOTIFY_CLIENT_ID }}" ]; then
+            echo "Missing repository secret SPOTIFY_CLIENT_ID. Add it under Settings, Secrets and variables, Actions."
+            exit 1
+          fi
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Write local configuration
+        run: |
+          cat > Config/Local.xcconfig <<'EOF'
+          DEVELOPMENT_TEAM =
+          LYRICAR_BUNDLE_PREFIX = ${{ inputs.bundle_prefix }}
+          SPOTIFY_CLIENT_ID = ${{ secrets.SPOTIFY_CLIENT_ID }}
+          EOF
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build for device without signing
+        run: |
+          xcodebuild \
+            -project Lyricar.xcodeproj \
+            -scheme Lyricar \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/Lyricar.app"
+          test -d "$APP_PATH" || { echo "Lyricar.app not found."; find build/DerivedData/Build/Products -maxdepth 2 -type d; exit 1; }
+          rm -rf Payload Lyricar-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r Lyricar-unsigned.ipa Payload
+          ls -lh Lyricar-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyricar-unsigned-ipa
+          path: Lyricar-unsigned.ipa
+          retention-days: 7
